@@ -181,7 +181,16 @@ def publish(ipks: list[Path], repo: Path, board: str, device: str, version: str,
         (repo / "signing.pub").write_bytes(public_key_file(key_text))
     catalog_path = repo / "index.json"
     catalog = json.loads(catalog_path.read_text(encoding="utf-8")) if catalog_path.is_file() else {"builds": []}
-    builds = [build for build in catalog.get("builds", []) if build.get("id") != firmware_id]
+    builds = []
+    for build in catalog.get("builds", []):
+        if build.get("id") == firmware_id:
+            continue
+        if build.get("device") == device:
+            earlier = str(build.get("id") or "")
+            if re.fullmatch(r"[0-9a-f]{8}", earlier) and (repo / earlier).is_dir():
+                shutil.rmtree(repo / earlier)
+            continue
+        builds.append(build)
     builds.append(
         {
             "id": firmware_id,
