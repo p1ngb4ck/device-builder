@@ -39,6 +39,7 @@ FIELDS = (
     "ESPHome-PSRAM",
     "ESPHome-IRAM",
     "ESPHome-Features",
+    "ESPHome-Core",
     "Description",
 )
 
