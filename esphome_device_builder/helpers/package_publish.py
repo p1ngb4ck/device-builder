@@ -40,6 +40,7 @@ FIELDS = (
     "ESPHome-IRAM",
     "ESPHome-Features",
     "ESPHome-Core",
+    "ESPHome-Install",
     "Description",
 )
 
