@@ -27,6 +27,10 @@ CLONE_DIR = "clone"
 SIGNING_KEY_ENV = "ESPHOME_PACKAGES_SIGNING_KEY"
 FIRMWARE_ID = re.compile(r"component_as_lib_abi_id = (\d+)u")
 PUBLISH_ERRORS = (OSError, ValueError, KeyError, tarfile.TarError, subprocess.CalledProcessError)
+RELEASE = re.compile(r"(\d+)\.(\d+)")
+KEEP_TEST_ROUNDS = 3
+KEEP_MAJORS = 3
+KEEP_CURRENT = 2
 
 FIELDS = (
     "Package",
@@ -155,9 +159,47 @@ def keygen(out: Path) -> Path:
     return pub
 
 
-def publish(ipks: list[Path], repo: Path, board: str, device: str, version: str, key_text: str = "") -> str:
+def release_number(text: str) -> tuple[int, int]:
+    match = RELEASE.fullmatch(text)
+    if match is None:
+        raise ValueError(f"release {text!r} is not MAJOR.MINOR")
+    return int(match.group(1)), int(match.group(2))
+
+
+def kept_rounds(builds: list[dict], members: set[str]) -> set[str]:
+    rounds: dict[str, tuple[set[str], set[tuple[int, int]]]] = {}
+    for build in builds:
+        name = build.get("round", "")
+        devices, releases = rounds.pop(name, (set(), set()))
+        devices.add(build["device"])
+        if build.get("release"):
+            releases.add(release_number(build["release"]))
+        rounds[name] = (devices, releases)
+    tests = [name for name, (_, releases) in rounds.items() if not releases]
+    complete = [name for name in tests if rounds[name][0] >= members]
+    numbers = sorted({number for _, releases in rounds.values() for number in releases}, reverse=True)
+    newest: dict[int, tuple[int, int]] = {}
+    for number in numbers:
+        newest.setdefault(number[0], number)
+    wanted = set(list(newest.values())[:KEEP_MAJORS])
+    wanted.update([number for number in numbers if number[0] == numbers[0][0]][:KEEP_CURRENT])
+    released = [name for name, (_, releases) in rounds.items() if releases & wanted]
+    return {*tests[-KEEP_TEST_ROUNDS:], *complete[-1:], *released, *list(rounds)[-1:]}
+
+
+def publish(
+    ipks: list[Path],
+    repo: Path,
+    board: str,
+    device: str,
+    version: str,
+    key_text: str = "",
+    build_round: dict | None = None,
+) -> str:
     if not ipks:
         raise ValueError("no .ipk files")
+    if build_round is not None and device not in build_round["members"]:
+        raise ValueError(f"{device} is no member of its round")
     found = []
     for ipk in sorted(ipks):
         data = ipk.read_bytes()
@@ -166,6 +208,37 @@ def publish(ipks: list[Path], repo: Path, board: str, device: str, version: str,
     if len(abis) != 1 or not next(iter(abis)).isdigit():
         raise ValueError("the packages do not carry one firmware id (ESPHome-ABI)")
     firmware_id = f"{int(found[0][2]['ESPHome-ABI']):08x}"
+    catalog_path = repo / "index.json"
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8")) if catalog_path.is_file() else {"builds": []}
+    entry = {
+        "id": firmware_id,
+        "board": board,
+        "device": device,
+        "version": version,
+        "date": datetime.date.today().isoformat(),
+        "architecture": found[0][2].get("Architecture", ""),
+    }
+    builds = []
+    for build in catalog.get("builds", []):
+        if build.get("id") != firmware_id:
+            builds.append(build)
+        else:
+            entry.update({key: build[key] for key in ("round", "commit", "release") if key in build})
+    if build_round is not None:
+        entry["round"] = build_round["round"]
+        entry["commit"] = build_round["commit"]
+    entry["packages"] = [fields["Package"] for _, _, fields in found]
+    builds.append(entry)
+    if build_round is None:
+        dropped = [
+            build for build in builds[:-1]
+            if build.get("device") == device and "round" not in build and not build.get("release")
+        ]
+    else:
+        members = set(build_round["members"])
+        series = [build for build in builds if build.get("device") in members]
+        kept = kept_rounds(series, members)
+        dropped = [build for build in series if build.get("round", "") not in kept]
     target = repo / firmware_id
     if target.exists():
         shutil.rmtree(target)
@@ -181,30 +254,11 @@ def publish(ipks: list[Path], repo: Path, board: str, device: str, version: str,
     if key_text.strip():
         (target / "Packages.sig").write_bytes(sign(index, key_text))
         (repo / "signing.pub").write_bytes(public_key_file(key_text))
-    catalog_path = repo / "index.json"
-    catalog = json.loads(catalog_path.read_text(encoding="utf-8")) if catalog_path.is_file() else {"builds": []}
-    builds = []
-    for build in catalog.get("builds", []):
-        if build.get("id") == firmware_id:
-            continue
-        if build.get("device") == device:
-            earlier = str(build.get("id") or "")
-            if re.fullmatch(r"[0-9a-f]{8}", earlier) and (repo / earlier).is_dir():
-                shutil.rmtree(repo / earlier)
-            continue
-        builds.append(build)
-    builds.append(
-        {
-            "id": firmware_id,
-            "board": board,
-            "device": device,
-            "version": version,
-            "date": datetime.date.today().isoformat(),
-            "architecture": found[0][2].get("Architecture", ""),
-            "packages": [fields["Package"] for _, _, fields in found],
-        }
-    )
-    catalog["builds"] = builds
+    for build in dropped:
+        earlier = str(build.get("id") or "")
+        if re.fullmatch(r"[0-9a-f]{8}", earlier) and (repo / earlier).is_dir():
+            shutil.rmtree(repo / earlier)
+    catalog["builds"] = [build for build in builds if build not in dropped]
     catalog_path.write_text(json.dumps(catalog, indent=1) + "\n", encoding="utf-8", newline="\n")
     return firmware_id
 
@@ -234,7 +288,7 @@ def _git(*args: str, cwd: Path | None = None) -> None:
     subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True)
 
 
-def publish_storage(storage_path: Path) -> str | None:
+def publish_storage(storage_path: Path, build_round: dict | None = None) -> str | None:
     if not enabled():
         return None
     storage = json.loads(storage_path.read_text(encoding="utf-8"))
@@ -256,6 +310,7 @@ def publish_storage(storage_path: Path) -> str | None:
         str(storage.get("name") or storage_path.stem),
         str(storage.get("esphome_version") or ""),
         key_text,
+        build_round,
     )
     _git("add", "-A", cwd=clone)
     _git(
