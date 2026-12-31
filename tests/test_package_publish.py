@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import itertools
 import json
@@ -261,6 +262,48 @@ def test_release_drops_what_it_replaces(repository: Repository) -> None:
     assert repository.rounds() == {"v1.1", "v1.2"}
 
 
+def test_dev_releases_drop_no_stable_one(repository: Repository) -> None:
+    repository.complete(10, "s1")
+    package_publish.release(repository.root, "0.1", "s1", set(MEMBERS), "stable")
+    repository.complete(20, "b1")
+    package_publish.release(repository.root, "0.2", "b1", set(MEMBERS), "beta")
+    for number in range(3, 7):
+        repository.complete(number * 10, f"d{number}")
+        package_publish.release(repository.root, f"0.{number}", f"d{number}", set(MEMBERS), "dev")
+    assert repository.rounds() == {"s1", "b1", "d5", "d6"}
+    channels = {build["round"]: build["channel"] for build in repository.updates()}
+    assert channels == {"s1": "stable", "b1": "beta", "d5": "dev", "d6": "dev"}
+
+
+def test_release_moves_to_a_stabler_channel(repository: Repository) -> None:
+    repository.complete(10, "r1")
+    package_publish.release(repository.root, "0.1", "r1", set(MEMBERS), "dev")
+    repository.complete(20, "r2")
+    package_publish.release(repository.root, "0.2", "r2", set(MEMBERS), "dev")
+    package_publish.release(repository.root, "0.1", "r1", set(MEMBERS), "stable")
+    channels = {build["round"]: build["channel"] for build in repository.updates()}
+    assert channels == {"r1": "stable", "r2": "dev"}
+    with pytest.raises(ValueError, match="not above"):
+        package_publish.release(repository.root, "0.1", "r1", set(MEMBERS), "beta")
+    package_publish.release(repository.root, "0.2", "r2", set(MEMBERS), "stable")
+    package_publish.withdraw(repository.root, "0.2", set(MEMBERS))
+    assert {build.get("channel") for build in repository.updates()} == {"stable", None}
+
+
+def test_number_and_age_rise_together_over_all_channels(repository: Repository) -> None:
+    repository.complete(10, "old")
+    repository.complete(20, "new")
+    package_publish.release(repository.root, "0.1", "new", set(MEMBERS), "dev")
+    with pytest.raises(ValueError, match="not newer"):
+        package_publish.release(repository.root, "0.2", "old", set(MEMBERS), "stable")
+
+
+def test_unknown_channel_is_refused(repository: Repository) -> None:
+    repository.complete(10, "r1")
+    with pytest.raises(ValueError, match="none of stable, beta, dev"):
+        package_publish.release(repository.root, "0.1", "r1", set(MEMBERS), "nightly")
+
+
 @pytest.mark.parametrize(
     ("number", "name", "reason"),
     [
@@ -444,13 +487,261 @@ def test_release_command(
     code, out, _ = command("release", "0.1", "--round", "r1")
     assert (code, len(checked), releases()) == (0, 3, {None})
     assert "would mark: max-rev0 00000003, max-rev1 00000001, max-rev3 00000002" in out
-    assert command("release", "0.1", "--round", "r1", "--yes")[0] == 0
+    assert command("release", "0.1", "--round", "r1", "--channel", "beta", "--yes")[0] == 0
     assert releases() == {"0.1"}
+    assert {build["channel"] for build in server.online("updates.json").values()} == {"beta"}
     assert "max-rev1  00000001" in command("rounds")[1]
-    code, _, err = command("release", "0.1", "--round", "r1", "--yes")
+    code, _, err = command("release", "0.1", "--round", "r1", "--channel", "dev", "--yes")
     assert (code, "not above" in err) == (1, True)
     assert command("withdraw", "0.1", "--yes")[0] == 0
     assert releases() == {None}
+
+
+def _firmware(name: str, chip: int = 13) -> bytes:
+    return b"\xe9" + bytes(11) + chip.to_bytes(2, "little") + name.encode()
+
+
+SPI_PINS = {
+    "spi_mode": 3, "spi_clk": 21, "spi_mosi": 23, "spi_miso": 22,
+    "spi_cs": 17, "spi_hs": 19, "spi_dr": 16,
+}
+
+
+class Coprocessor:
+    def __init__(self, tmp_path: Path) -> None:
+        self.tmp_path = tmp_path
+        self.root = tmp_path / "packages"
+        self.root.mkdir()
+
+    def source(self, name: str) -> str:
+        return (self.tmp_path / name).as_uri() + "/"
+
+    def firmware(self, name: str) -> Path:
+        folder = self.tmp_path / name
+        folder.mkdir()
+
+        def files(**names: str) -> dict:
+            item = {}
+            for prefix, file in names.items():
+                data = _firmware(f"{name} {file}")
+                (folder / file).write_bytes(data)
+                item[f"{prefix}url"] = file
+                item[f"{prefix}sha256"] = hashlib.sha256(data).hexdigest()
+            return item
+
+        offload = {
+            "version": "3.1.0+xbt.144",
+            **files(**{"": "offload.bin", "minimal_": "minimal.bin"}),
+            "minimal_revision": 1,
+            "buses": ["sdio", "spi", "spi_hd"],
+        }
+        stock = [
+            {
+                "version": "3.1.0",
+                "variant": variant,
+                **files(**{"": f"{variant}.bin", "factory_": f"{variant}.factory.bin"}),
+                "buses": [variant],
+                **pins,
+            }
+            for variant, pins in (("sdio", {}), ("spi", SPI_PINS))
+        ]
+        self.manifest(name, "manifest_bt-offload.json", [offload])
+        self.manifest(name, "manifest_stock.json", stock)
+        return folder
+
+    def manifest(self, name: str, file: str, versions: list[dict]) -> None:
+        text = json.dumps({"versions": versions})
+        (self.tmp_path / name / file).write_text(text, encoding="utf-8")
+
+    def release(self, number: int, name: str, channel: str = "stable") -> list[dict]:
+        return package_publish.release_coprocessor(
+            self.root, number, channel, self.source(name)
+        )
+
+    def versions(self) -> list[dict]:
+        text = (self.root / "coprocessor-updates.json").read_text(encoding="utf-8")
+        return json.loads(text)["versions"]
+
+    def channels(self) -> dict[int, str]:
+        return {entry["number"]: entry["channel"] for entry in self.versions()}
+
+
+@pytest.fixture
+def coprocessor(tmp_path: Path) -> Coprocessor:
+    return Coprocessor(tmp_path)
+
+
+def test_coprocessor_entries(coprocessor: Coprocessor) -> None:
+    folder = coprocessor.firmware("a")
+    coprocessor.release(7, "a", "beta")
+
+    def file(prefix: str, name: str) -> dict:
+        data = (folder / name).read_bytes()
+        return {
+            f"{prefix}url": coprocessor.source("a") + name,
+            f"{prefix}sha256": hashlib.sha256(data).hexdigest(),
+            f"{prefix}size": len(data),
+        }
+
+    given = {"chip": "esp32c6", "number": 7, "channel": "beta", "published": 1000}
+    offload, sdio, spi = coprocessor.versions()
+    assert list(offload.items()) == list(
+        {
+            "version": "3.1.0+xbt.144",
+            "kind": "offload",
+            **given,
+            **file("", "offload.bin"),
+            **file("minimal_", "minimal.bin"),
+            "minimal_revision": 1,
+            "buses": ["sdio", "spi", "spi_hd"],
+        }.items()
+    )
+    stock = {"version": "3.1.0", "kind": "stock"}
+    assert sdio == {
+        **stock,
+        "variant": "sdio",
+        **given,
+        **file("", "sdio.bin"),
+        **file("factory_", "sdio.factory.bin"),
+        "buses": ["sdio"],
+    }
+    assert {key: spi[key] for key in SPI_PINS} == SPI_PINS
+
+
+def test_coprocessor_factory_image_of_offload_is_taken_over(coprocessor: Coprocessor) -> None:
+    folder = coprocessor.firmware("a")
+    manifest = json.loads((folder / "manifest_bt-offload.json").read_text(encoding="utf-8"))
+    (folder / "factory.bin").write_bytes(b"factory")
+    manifest["versions"][0] |= {
+        "factory_url": "factory.bin",
+        "factory_sha256": hashlib.sha256(b"factory").hexdigest(),
+    }
+    coprocessor.manifest("a", "manifest_bt-offload.json", manifest["versions"])
+    coprocessor.release(1, "a")
+    assert coprocessor.versions()[0]["factory_size"] == 7
+
+
+def test_coprocessor_release_moves_to_a_stabler_channel(coprocessor: Coprocessor) -> None:
+    for number, name in ((1, "a"), (2, "b")):
+        coprocessor.firmware(name)
+        coprocessor.release(number, name, "dev")
+    published = coprocessor.versions()[-1]["published"]
+    coprocessor.release(1, "b", "stable")
+    assert coprocessor.channels() == {2: "dev", 1: "stable"}
+    moved = coprocessor.versions()[-1]
+    assert (moved["published"], moved["url"].rsplit("/", 2)[1]) == (published, "a")
+    with pytest.raises(ValueError, match="not above"):
+        coprocessor.release(1, "a", "beta")
+    with pytest.raises(ValueError, match="released already"):
+        coprocessor.release(3, "b", "stable")
+
+
+def test_coprocessor_releases_kept_per_channel(coprocessor: Coprocessor) -> None:
+    for number in range(1, 8):
+        coprocessor.firmware(f"f{number}")
+        coprocessor.release(number, f"f{number}", "stable" if number < 4 else "dev")
+    assert coprocessor.channels() == {7: "dev", 6: "dev", 3: "stable", 2: "stable"}
+    assert len(coprocessor.versions()) == 12
+
+
+def test_withdrawn_coprocessor_number_can_be_given_again(coprocessor: Coprocessor) -> None:
+    coprocessor.firmware("a")
+    coprocessor.release(1, "a")
+    package_publish.withdraw_coprocessor(coprocessor.root, 1)
+    assert coprocessor.versions() == []
+    with pytest.raises(ValueError, match="no release 1"):
+        package_publish.withdraw_coprocessor(coprocessor.root, 1)
+    coprocessor.release(1, "a")
+    assert coprocessor.channels() == {1: "stable"}
+
+
+@pytest.mark.parametrize(
+    ("file", "content", "reason"),
+    [
+        ("offload.bin", _firmware("other"), "offload.bin: the sha256 does not match"),
+        ("minimal.bin", b"", "minimal.bin: the sha256 does not match"),
+        ("spi.factory.bin", b"", "spi.factory.bin: the sha256 does not match"),
+        ("sdio.bin", None, "sdio.bin: "),
+        ("minimal.bin", None, "minimal.bin: "),
+        ("manifest_bt-offload.json", None, "manifest_bt-offload.json: "),
+        ("manifest_stock.json", b'{"versions": []}', "no stock firmware"),
+        ("manifest_stock.json", b'{"versions": [{"version": "3.1.0"}]}', "without sha256, url"),
+    ],
+)
+def test_coprocessor_release_refused(
+    coprocessor: Coprocessor, file: str, content: bytes | None, reason: str
+) -> None:
+    coprocessor.firmware("a")
+    coprocessor.release(1, "a")
+    before = coprocessor.versions()
+    folder = coprocessor.firmware("b")
+    if content is None:
+        (folder / file).unlink()
+    else:
+        (folder / file).write_bytes(content)
+    with pytest.raises(ValueError, match=reason):
+        coprocessor.release(2, "b")
+    assert coprocessor.versions() == before
+
+
+def test_coprocessor_image_of_another_chip_is_refused(coprocessor: Coprocessor) -> None:
+    folder = coprocessor.firmware("a")
+    data = _firmware("s3", chip=9)
+    (folder / "offload.bin").write_bytes(data)
+    entry = {"version": "1", "url": "offload.bin", "sha256": hashlib.sha256(data).hexdigest()}
+    coprocessor.manifest("a", "manifest_bt-offload.json", [entry])
+    with pytest.raises(ValueError, match="no image for this coprocessor"):
+        coprocessor.release(1, "a")
+
+
+def test_moved_coprocessor_release_is_checked_again(coprocessor: Coprocessor) -> None:
+    folder = coprocessor.firmware("a")
+    coprocessor.release(1, "a", "dev")
+    (folder / "sdio.bin").unlink()
+    with pytest.raises(ValueError, match="sdio.bin"):
+        coprocessor.release(1, "a", "stable")
+    assert coprocessor.channels() == {1: "dev"}
+
+
+def test_updates_name_no_coprocessor(repository: Repository) -> None:
+    marks = {
+        "round": "r1", "commit": "c1", "members": MEMBERS, "verified": True,
+        "image": {"url": "u1"}, "c6": {"offload": "3.1.0"},
+    }
+    package_publish.publish(
+        [_ipk(repository.ipks, 1)], repository.root, "esp32p4", REV1, "1", build_round=marks
+    )
+    assert "c6" not in repository.updates()[0]
+    assert "c6" not in repository.builds()[1]
+
+
+def test_coprocessor_command(
+    server: Server,
+    coprocessor: Coprocessor,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    coprocessor.firmware("a")
+    source = ("--source", coprocessor.source("a"))
+
+    def command(*args: str) -> tuple[int, str, str]:
+        monkeypatch.setattr("sys.argv", ["p", *args])
+        code = package_publish.main()
+        return code, *capsys.readouterr()
+
+    assert "no coprocessor release yet" in command("coprocessor-rounds")[1]
+    code, out, _ = command("coprocessor-release", "1", *source)
+    assert (code, "would mark: esp32c6 offload 3.1.0+xbt.144" in out) == (0, True)
+    assert "no coprocessor release yet" in command("coprocessor-rounds")[1]
+    assert command("coprocessor-release", "1", *source, "--channel", "dev", "--yes")[0] == 0
+    server.publish(7, REV1)
+    out = command("coprocessor-rounds")[1]
+    assert "release 1 dev" in out
+    assert "  esp32c6 stock spi  3.1.0" in out
+    code, _, err = command("coprocessor-release", "1", *source, "--channel", "dev", "--yes")
+    assert (code, "not above" in err) == (1, True)
+    assert command("coprocessor-withdraw", "1", "--yes")[0] == 0
+    assert "no coprocessor release yet" in command("coprocessor-rounds")[1]
 
 
 def test_publish_storage_pushes_the_round(server: Server) -> None:

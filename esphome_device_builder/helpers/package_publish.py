@@ -5,6 +5,7 @@ import base64
 import datetime
 import gzip
 import hashlib
+import http.client
 import io
 import json
 import logging
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tarfile
 import time
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -39,8 +41,11 @@ LOCK_FILE = "clone.lock"
 CATALOG_FILE = "index.json"
 UPDATES_FILE = "updates.json"
 BUILD_MARKS = ("round", "commit", "verified", "image")
-KEPT_MARKS = (*BUILD_MARKS, "release", "date", "published")
-UPDATE_FIELDS = ("id", "board", "device", "release", "round", "commit", "published", "image")
+KEPT_MARKS = (*BUILD_MARKS, "release", "channel", "date", "published")
+UPDATE_FIELDS = (
+    "id", "board", "device", "release", "channel", "round", "commit", "published", "image"
+)
+CHANNELS = ("stable", "beta", "dev")
 GIT_TIMEOUT = 600
 LOCK_TIMEOUT = 900
 PUSH_TRIES = 3
@@ -51,6 +56,18 @@ RELEASE = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)")
 KEEP_TEST_ROUNDS = 3
 KEEP_MAJORS = 3
 KEEP_CURRENT = 2
+
+COPROCESSOR_FILE = "coprocessor-updates.json"
+COPROCESSOR_MANIFESTS = {"offload": "manifest_bt-offload.json", "stock": "manifest_stock.json"}
+COPROCESSOR_CHIPS = {13: "esp32c6", 23: "esp32c5"}
+COPROCESSOR_FIELDS = (
+    "version", "kind", "variant", "chip", "number", "channel", "published",
+    "url", "sha256", "size",
+    "minimal_url", "minimal_sha256", "minimal_size", "minimal_revision",
+    "factory_url", "factory_sha256", "factory_size",
+    "buses",
+)
+APP_MAGIC = 0xE9
 
 FIELDS = (
     "Package",
@@ -191,23 +208,38 @@ def release_number(text: str) -> tuple[int, int]:
     return int(match.group(1)), int(match.group(2))
 
 
-def kept_rounds(builds: list[dict], members: set[str]) -> set[str]:
-    rounds: dict[str, tuple[set[str], set[tuple[int, int]]]] = {}
+def channel_rank(build: dict) -> int:
+    return CHANNELS.index(build.get("channel", CHANNELS[0]))
+
+
+def kept_numbers(numbers: set[tuple[int, int]]) -> set[tuple[int, int]]:
+    ordered = sorted(numbers, reverse=True)
+    newest: dict[int, tuple[int, int]] = {}
+    for number in ordered:
+        newest.setdefault(number[0], number)
+    current = [number for number in ordered if number[0] == ordered[0][0]]
+    return {*list(newest.values())[:KEEP_MAJORS], *current[:KEEP_CURRENT]}
+
+
+def kept_rounds(
+    builds: list[dict], members: set[str], key: Callable[..., tuple[int, int]] = release_number
+) -> set[str]:
+    rounds: dict[str, tuple[set[str], set[tuple[int, tuple[int, int]]]]] = {}
     for build in builds:
         name = build.get("round", "")
         devices, releases = rounds.pop(name, (set(), set()))
         devices.add(build["device"])
         if build.get("release"):
-            releases.add(release_number(build["release"]))
+            releases.add((channel_rank(build), key(build["release"])))
         rounds[name] = (devices, releases)
     tests = [name for name, (_, releases) in rounds.items() if not releases]
     complete = [name for name in tests if rounds[name][0] >= members]
-    numbers = sorted({number for _, releases in rounds.values() for number in releases}, reverse=True)
-    newest: dict[int, tuple[int, int]] = {}
-    for number in numbers:
-        newest.setdefault(number[0], number)
-    wanted = set(list(newest.values())[:KEEP_MAJORS])
-    wanted.update([number for number in numbers if number[0] == numbers[0][0]][:KEEP_CURRENT])
+    given = {release for _, releases in rounds.values() for release in releases}
+    wanted = {
+        (rank, number)
+        for rank in range(len(CHANNELS))
+        for number in kept_numbers({number for channel, number in given if channel == rank})
+    }
     released = [name for name, (_, releases) in rounds.items() if releases & wanted]
     return {*tests[-KEEP_TEST_ROUNDS:], *complete[-1:], *released, *list(rounds)[-1:]}
 
@@ -217,10 +249,16 @@ def read_catalog(repo: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {"builds": []}
 
 
-def dropped_builds(builds: list[dict], members: set[str]) -> list[dict]:
+def dropped_builds(
+    builds: list[dict], members: set[str], key: Callable[..., tuple[int, int]] = release_number
+) -> list[dict]:
     series = [build for build in builds if build.get("device") in members]
-    kept = kept_rounds(series, members)
+    kept = kept_rounds(series, members, key)
     return [build for build in series if build.get("round", "") not in kept]
+
+
+def write_json(path: Path, content: dict) -> None:
+    path.write_text(json.dumps(content, indent=1) + "\n", encoding="utf-8", newline="\n")
 
 
 def write_catalog(repo: Path, catalog: dict, builds: list[dict], dropped: list[dict]) -> None:
@@ -235,37 +273,66 @@ def write_catalog(repo: Path, catalog: dict, builds: list[dict], dropped: list[d
         if "image" in build and build.get("verified")
     ]
     updates.sort(key=lambda build: build.get("published", 0))
-    for name, content in ((CATALOG_FILE, catalog), (UPDATES_FILE, {"builds": updates})):
-        (repo / name).write_text(json.dumps(content, indent=1) + "\n", encoding="utf-8", newline="\n")
+    write_json(repo / CATALOG_FILE, catalog)
+    write_json(repo / UPDATES_FILE, {"builds": updates})
 
 
-def release(repo: Path, number: str, name: str, members: set[str]) -> list[dict]:
-    wanted = release_number(number)
+def mark_release(
+    series: list[dict],
+    number: str | int,
+    name: str,
+    members: set[str],
+    channel: str,
+    key: Callable[..., tuple[int, int]] = release_number,
+) -> list[dict]:
+    """Give a round its number and channel; its own number again moves it to a stabler channel."""
+    wanted = key(number)
+    if channel not in CHANNELS:
+        raise ValueError(f"channel {channel!r} is none of {', '.join(CHANNELS)}")
+    rank = CHANNELS.index(channel)
+    of_round = [build for build in series if build.get("round") == name]
+    marked = [build for build in of_round if build.get("release")]
+    moved = [build for build in marked if build["release"] == number and channel_rank(build) > rank]
+    given = [build["release"] for build in series if build.get("release")]
+    newest = max(given, key=key, default=None)
+    if not moved and newest is not None and wanted <= key(newest):
+        raise ValueError(f"release {number} is not above the newest one, {newest}")
+    chosen = {build["device"]: build for build in moved or of_round}
+    if missing := members - set(chosen):
+        raise ValueError(f"round {name} lacks {', '.join(sorted(missing))}")
+    if marked and not moved:
+        raise ValueError(f"round {name} is released already")
+    seen = [
+        build
+        for build in series
+        if build.get("release")
+        and build.get("round") != name
+        and (not moved or channel_rank(build) <= rank)
+    ]
+    latest = max(seen, key=lambda build: build["published"], default=None)
+    if latest and min(build["published"] for build in chosen.values()) <= latest["published"]:
+        raise ValueError(f"round {name} is not newer than release {latest['release']}")
+    for build in chosen.values():
+        build["release"] = number
+        build["channel"] = channel
+    return [chosen[device] for device in sorted(chosen)]
+
+
+def release(
+    repo: Path, number: str, name: str, members: set[str], channel: str = CHANNELS[0]
+) -> list[dict]:
     catalog = read_catalog(repo)
     builds = catalog["builds"]
     series = [build for build in builds if build.get("device") in members]
-    given = [build["release"] for build in series if build.get("release")]
-    newest = max(given, key=release_number, default=None)
-    if newest is not None and wanted <= release_number(newest):
-        raise ValueError(f"release {number} is not above the newest one, {newest}")
-    of_round = [build for build in series if build.get("round") == name]
-    chosen = {build["device"]: build for build in of_round}
-    if missing := members - set(chosen):
-        raise ValueError(f"round {name} lacks {', '.join(sorted(missing))}")
-    if any(build.get("release") for build in of_round):
-        raise ValueError(f"round {name} is released already")
-    for device, build in sorted(chosen.items()):
+    chosen = mark_release(series, number, name, members, channel)
+    for build in chosen:
+        what = f"{build['device']} {build['id']}"
         if not build.get("verified"):
-            raise ValueError(f"{device} {build['id']}: the package check has findings or did not run")
+            raise ValueError(f"{what}: the package check has findings or did not run")
         if "image" not in build or not (repo / build["id"] / "Packages").is_file():
-            raise ValueError(f"{device} {build['id']}: no image or no packages")
-    current = [build["published"] for build in series if build.get("release") == newest and newest]
-    if min(build["published"] for build in chosen.values()) <= max(current, default=-1):
-        raise ValueError(f"round {name} is not newer than release {newest}")
-    for build in chosen.values():
-        build["release"] = number
+            raise ValueError(f"{what}: no image or no packages")
     write_catalog(repo, catalog, builds, dropped_builds(builds, members))
-    return [chosen[device] for device in sorted(chosen)]
+    return chosen
 
 
 def withdraw(repo: Path, number: str, members: set[str]) -> list[dict]:
@@ -276,6 +343,7 @@ def withdraw(repo: Path, number: str, members: set[str]) -> list[dict]:
         raise ValueError(f"no release {number}")
     for build in marked:
         del build["release"]
+        build.pop("channel", None)
     write_catalog(repo, catalog, builds, [])
     return marked
 
@@ -288,6 +356,134 @@ def check_images(builds: list[dict]) -> None:
             size = int(answer.headers.get("Content-Length") or 0)
         if size != image["size"]:
             raise ValueError(f"{build['id']}: {image['url']} has {size} bytes, not {image['size']}")
+
+
+def fetch(address: str) -> bytes:
+    try:
+        with urllib.request.urlopen(address, timeout=60) as answer:
+            return answer.read()
+    except (OSError, http.client.HTTPException) as err:
+        raise ValueError(f"{address}: {err}") from err
+
+
+def checked_files(entry: dict) -> dict:
+    """The chip and file sizes of a coprocessor entry whose files all match their sha256."""
+    found: dict = {}
+    for prefix in ("", "minimal_", "factory_"):
+        address = entry.get(f"{prefix}url")
+        if address is None:
+            continue
+        data = fetch(address)
+        if hashlib.sha256(data).hexdigest() != entry.get(f"{prefix}sha256"):
+            raise ValueError(f"{address}: the sha256 does not match")
+        found[f"{prefix}size"] = len(data)
+        # a factory image does not start with an image header on every chip
+        if prefix == "factory_":
+            continue
+        is_image = len(data) >= 14 and data[0] == APP_MAGIC
+        chip = COPROCESSOR_CHIPS.get(struct.unpack_from("<H", data, 12)[0]) if is_image else None
+        if chip is None or found.setdefault("chip", chip) != chip:
+            raise ValueError(f"{address}: no image for this coprocessor")
+    return found
+
+
+def coprocessor_number(number: int) -> tuple[int, int]:
+    if number < 1:
+        raise ValueError(f"release {number} is not a number from 1")
+    return 0, number
+
+
+def coprocessor_name(entry: dict) -> str:
+    return " ".join(entry[key] for key in ("chip", "kind", "variant") if key in entry)
+
+
+def coprocessor_round(source: str, number: int, channel: str) -> list[dict]:
+    """The entries of both manifests at the address source, every file checked."""
+    published = int(time.time())
+    entries: dict[str, dict] = {}
+    for kind, name in COPROCESSOR_MANIFESTS.items():
+        versions = json.loads(fetch(urllib.parse.urljoin(source, name))).get("versions")
+        if not versions:
+            raise ValueError(f"{name}: no {kind} firmware")
+        for version in versions:
+            if missing := {"version", "url", "sha256"} - set(version):
+                raise ValueError(f"{name}: an entry without {', '.join(sorted(missing))}")
+            entry = {
+                key: urllib.parse.urljoin(source, value) if key.endswith("url") else value
+                for key, value in version.items()
+            }
+            entry.update(checked_files(entry))
+            entry.update(kind=kind, number=number, channel=channel, published=published)
+            device = coprocessor_name(entry)
+            if device in entries:
+                raise ValueError(f"{name}: {device} twice")
+            fields = (*COPROCESSOR_FIELDS, *entry)
+            entries[device] = {key: entry[key] for key in fields if key in entry}
+    return list(entries.values())
+
+
+def read_coprocessor(repo: Path) -> list[dict]:
+    path = repo / COPROCESSOR_FILE
+    versions = json.loads(path.read_text(encoding="utf-8"))["versions"] if path.is_file() else []
+    return sorted(versions, key=lambda entry: entry["number"])
+
+
+def write_coprocessor(repo: Path, entries: list[dict]) -> None:
+    newest_first = sorted(entries, key=lambda entry: entry["number"], reverse=True)
+    write_json(repo / COPROCESSOR_FILE, {"versions": newest_first})
+
+
+def coprocessor_build(entry: dict) -> dict:
+    return {
+        "device": coprocessor_name(entry),
+        "round": entry["url"].rsplit("/", 1)[0],
+        "published": entry["published"],
+        "entry": entry,
+    }
+
+
+def release_coprocessor(repo: Path, number: int, channel: str, source: str) -> list[dict]:
+    """Release the files at source as number; a number given before moves to a stabler channel."""
+    builds = [
+        {**coprocessor_build(entry), "release": entry["number"], "channel": entry["channel"]}
+        for entry in read_coprocessor(repo)
+    ]
+    of_round = [build for build in builds if build["release"] == number]
+    for build in of_round:
+        checked_files(build["entry"])
+    if not of_round:
+        entries = coprocessor_round(source, number, channel)
+        of_round = [coprocessor_build(entry) for entry in entries]
+        builds += of_round
+    name = of_round[0]["round"]
+    members = {build["device"] for build in of_round}
+    chosen = mark_release(builds, number, name, members, channel, coprocessor_number)
+    for build in chosen:
+        build["entry"]["channel"] = channel
+    dropped = dropped_builds(builds, {build["device"] for build in builds}, coprocessor_number)
+    write_coprocessor(repo, [build["entry"] for build in builds if build not in dropped])
+    return [build["entry"] for build in chosen]
+
+
+def withdraw_coprocessor(repo: Path, number: int) -> list[dict]:
+    entries = read_coprocessor(repo)
+    gone = [entry for entry in entries if entry["number"] == number]
+    if not gone:
+        raise ValueError(f"no release {number}")
+    write_coprocessor(repo, [entry for entry in entries if entry["number"] != number])
+    return gone
+
+
+def coprocessor_lines(repo: Path) -> list[str]:
+    rounds: dict[int, list[dict]] = {}
+    for entry in read_coprocessor(repo):
+        rounds.setdefault(entry["number"], []).append(entry)
+    lines = []
+    for number, entries in rounds.items():
+        date = datetime.date.fromtimestamp(entries[0]["published"]).isoformat()
+        lines.append(f"release {number} {entries[0]['channel']}  {date}")
+        lines += [f"  {coprocessor_name(entry)}  {entry['version']}" for entry in entries]
+    return lines or ["no coprocessor release yet"]
 
 
 def round_lines(repo: Path, members: set[str]) -> list[str]:
@@ -303,7 +499,7 @@ def round_lines(repo: Path, members: set[str]) -> list[str]:
         lines += [
             f"  {build['device']}  {build['id']}  {build['date']}"
             f"  {'checked' if build.get('verified') else 'not checked'}"
-            f"  {'release ' + build['release'] if build.get('release') else 'test'}"
+            f"  {'release ' + build['release'] + ' ' + CHANNELS[channel_rank(build)] if build.get('release') else 'test'}"
             for build in builds
         ]
     return lines
@@ -491,6 +687,28 @@ def publish_storage(storage_path: Path, build_round: dict | None = None) -> str 
     return firmware_id
 
 
+def outcome(what: str, marked: str, done: bool) -> tuple[list[str], str | None]:
+    if not done:
+        return [f"{what} would mark: {marked}", "nothing changed; with --yes it is done"], None
+    return [f"{what}: {marked}"], f"{what}: {marked}"
+
+
+def coprocessor_command(args: argparse.Namespace) -> list[str]:
+    def mark(clone: Path) -> tuple[list[str], str | None]:
+        if args.command == "coprocessor-rounds":
+            return coprocessor_lines(clone), None
+        what = f"{args.command.replace('-', ' ')} {args.number}"
+        if args.command == "coprocessor-withdraw":
+            entries = withdraw_coprocessor(clone, args.number)
+        else:
+            entries = release_coprocessor(clone, args.number, args.channel, args.source)
+            what += f" {args.channel}"
+        names = ", ".join(f"{coprocessor_name(entry)} {entry['version']}" for entry in entries)
+        return outcome(what, names, args.yes)
+
+    return change_repository(mark)
+
+
 def release_command(args: argparse.Namespace) -> list[str]:
     members = set(args.member)
 
@@ -500,12 +718,13 @@ def release_command(args: argparse.Namespace) -> list[str]:
         if args.command == "withdraw":
             marked = withdraw(clone, args.number, members)
         else:
-            marked = release(clone, args.number, args.round, members)
+            marked = release(clone, args.number, args.round, members, args.channel)
             check_images(marked)
+        what = f"{args.command} {args.number}"
+        if args.command == "release":
+            what += f" {args.channel}"
         ids = ", ".join(f"{build['device']} {build['id']}" for build in marked)
-        if not args.yes:
-            return [f"{args.command} {args.number} would mark: {ids}", "nothing changed; with --yes it is done"], None
-        return [f"{args.command} {args.number}: {ids}"], f"{args.command} {args.number}: {ids}"
+        return outcome(what, ids, args.yes)
 
     return change_repository(mark)
 
@@ -524,19 +743,29 @@ def main() -> int:
     shown = sub.add_parser("rounds")
     marked = sub.add_parser("release")
     marked.add_argument("--round", required=True)
+    marked.add_argument("--channel", choices=CHANNELS, default=CHANNELS[0])
     unmarked = sub.add_parser("withdraw")
     for command in (marked, unmarked):
         command.add_argument("number")
         command.add_argument("--yes", action="store_true")
     for command in (shown, marked, unmarked):
         command.add_argument("--member", action="append", required=True)
+    sub.add_parser("coprocessor-rounds")
+    marked = sub.add_parser("coprocessor-release")
+    marked.add_argument("--source", required=True)
+    marked.add_argument("--channel", choices=CHANNELS, default=CHANNELS[0])
+    unmarked = sub.add_parser("coprocessor-withdraw")
+    for command in (marked, unmarked):
+        command.add_argument("number", type=int)
+        command.add_argument("--yes", action="store_true")
     args = parser.parse_args()
     if args.command == "keygen":
         print(keygen(args.out))
         return 0
     if args.command != "publish":
+        coprocessor = args.command.startswith("coprocessor-")
         try:
-            print("\n".join(release_command(args)))
+            print("\n".join((coprocessor_command if coprocessor else release_command)(args)))
         except PUBLISH_ERRORS as err:
             print(err, file=sys.stderr)
             return 1
