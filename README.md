@@ -1,3 +1,82 @@
+# Device builder for P4NOS
+
+This is ESPHome's [device builder](https://github.com/esphome/device-builder), the web page for editing and compiling ESPHome configurations, with a few
+additions for [P4NOS](https://p4nos.vmzone.de). It is based on ESPHome's version of 25 October 2026.
+
+**You want the normal device builder?** Take [ESPHome's own](https://github.com/esphome/device-builder). The package on PyPI and the Home Assistant add-on are
+that one too, without the additions below.
+
+## What is added
+
+| Addition | What it does |
+|---|---|
+| Package repository | after a compile, the packages of the firmware go into a package repository of your own, from which the panels load them |
+| Chip revision | remembers the chip revision of each ESP32-P4 and passes it to its builds |
+| Private components | `external_components` from private GitHub repositories |
+| One more board | Espressif ESP32-S31-Function-CoreBoard-1 |
+
+## Install
+
+Into the same Python environment as ESPHome:
+
+```
+pip install git+https://github.com/p1ngb4ck/device-builder.git
+esphome-device-builder --host 127.0.0.1 CONFIG_FOLDER
+```
+
+Then open `http://127.0.0.1:6052`. Without `--host` everybody in your network can reach the page, unless you set `ESPHOME_USERNAME` and `ESPHOME_PASSWORD`.
+To build P4NOS you also need [our ESPHome](https://github.com/p1ngb4ck/esphome):
+[Build environment](https://p4nos.vmzone.de/docs/build-environment.html).
+
+## Package repository
+
+`esphome_device_builder/helpers/package_publish.py` writes it. The script also runs by itself, without installing anything:
+
+| Command | What it does |
+|---|---|
+| `publish` | puts the packages of one build into a folder and updates its lists |
+| `rounds` | shows the builds in your repository |
+| `release`, `withdraw` | offers a build to the panels as an update, or takes the offer back |
+| `coprocessor-rounds`, `coprocessor-release`, `coprocessor-withdraw` | the same for the firmware of the coprocessor |
+| `keygen` | makes a key to sign the lists with |
+
+`publish` and `keygen` work on any folder, the other commands on the repository set up below. Signing needs the Python package `cryptography`.
+
+It publishes by itself after a compile when the folder `~/.config/esphome-packages/` holds these files:
+
+| File | Content |
+|---|---|
+| `repository` | the git address of your package repository |
+| `deploy_key` | a private SSH key that may write to it |
+| `signing.sec` | optional: the key for the signatures |
+
+Step by step: [Build, publish, install](https://p4nos.vmzone.de/docs/publish.html).
+
+## Private components
+
+`~/.config/esphome-device-builder/private_sources.json` lists the repositories:
+
+```json
+{"repos": [{"repo": "YOU/private-components"}]}
+```
+
+A configuration then uses them like public ones, `github://YOU/private-components@main`. They are fetched with the SSH key of the user who runs the device
+builder; another address goes into `fetch_url`.
+
+## Old: OTA system
+
+`docs/README-OTA-SYSTEM.md` and `docs/AGENTS-OTA-SYSTEM.md` describe a second, small firmware for updates. P4NOS no longer uses it: it has one firmware with
+a safe mode.
+
+## Bugs
+
+With the additions: [issues here](https://github.com/p1ngb4ck/device-builder/issues). With everything else:
+[ESPHome's device builder](https://github.com/esphome/device-builder/issues).
+
+---
+
+The text of ESPHome's device builder follows unchanged.
+
 # ESPHome Device Builder Dashboard
 
 [![PyPI version](https://img.shields.io/pypi/v/esphome-device-builder.svg)](https://pypi.org/project/esphome-device-builder/) [![codecov](https://codecov.io/gh/esphome/device-builder/branch/main/graph/badge.svg)](https://codecov.io/gh/esphome/device-builder) [![CodSpeed](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://codspeed.io/esphome/device-builder)
